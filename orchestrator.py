@@ -255,12 +255,13 @@ class Orchestrator:
         # --------------------------------------------------
 
         ai_prompt = (
-            "You are an IBM MQ DLQ triage assistant. "
-            "Analyze the evidence below.\n"
-            "Do not claim an action has been executed. "
-            "Do not recommend automatic replay.\n"
-            "Default to HOLD if evidence is incomplete. "
-            "Separate confirmed evidence from assumptions.\n\n"
+            "You are Gemini, the reasoning engine for an IBM MQ DLQ support agent. "
+            "Analyze the failure and provide a short summary plus an actionable recovery plan. "
+            "Use these headings: SUMMARY, ROOT CAUSE, CONFIRMED EVIDENCE, UNKNOWN, "
+            "RECOVERY PLAN, SELF-HEALING DECISION, VERIFICATION.\n"
+            "Do not claim any MQ write or recovery action has occurred. "
+            "Live replay is disabled in this application; only propose safe steps. "
+            "Default to HOLD if evidence is incomplete. Separate confirmed facts from assumptions.\n\n"
 
             f"Message ID: {msg_id}\n"
             f"Target Queue: {target_queue}\n"
@@ -392,6 +393,16 @@ class Orchestrator:
                 "Keep the message on the DLQ. Review the reason code and "
                 "destination evidence, and have an MQ administrator verify "
                 "the blocker before considering recovery."
+            )
+
+        # If Gemini succeeded, surface its message-specific plan in the UI.
+        # Keep the deterministic safety instruction appended so the model text
+        # cannot accidentally imply that an MQ action is already authorized.
+        if ai_success and analysis_text:
+            remediation = (
+                analysis_text.strip()
+                + "\n\nExecution status: analysis/planning only. Live MQ recovery is disabled; "
+                + "no message was replayed, removed, or changed by this run."
             )
 
         # --------------------------------------------------

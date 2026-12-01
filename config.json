@@ -1,5 +1,5 @@
 {
-  "_comment": "Central configuration for IBM MQ & ACE DLQ Resolution Agent. Edit values here \u2014 no code changes required.",
+  "_comment": "Central configuration for IBM MQ & ACE DLQ Resolution Agent. Edit values here — no code changes required.",
   "server": {
     "port": 4000,
     "host": "127.0.0.1"
@@ -48,10 +48,13 @@
     "maxRetainedMessages": 200,
     "maxAlerts": 50
   },
-  "agent": {
-    "model": "gemini-3.5-flash",
-    "timeoutSeconds": 180
-  },
+ "agent": {
+  "model": "gemini-3.5-flash",
+  "fallbackModel": "gemini-2.5-flash",
+  "timeoutSeconds": 45,
+  "maxRetries": 2,
+  "retryDelaySeconds": 2
+},
   "ace": {
     "integrationNode": "",
     "serverName": "",
