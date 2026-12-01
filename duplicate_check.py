@@ -1,19 +1,24 @@
-"""duplicate_check.py — Trusted duplicate-message verification for DLQ replay safety.
 
-Uses the SQLite database defined in config.json → duplicateCheck section.
-A message is considered a duplicate if its message_id already exists in
-the processed_messages table. Returns 'unique', 'duplicate', or 'inconclusive'.
+"""
+duplicate_check.py
+
+Safe duplicate-message checking for DLQ recovery.
+
+verify() is READ-ONLY.
+mark_processed() must only be called after independently verified recovery.
 """
 
 from __future__ import annotations
 
 import sqlite3
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
 import config_loader
 
+logger = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parent
 
 
@@ -23,74 +28,136 @@ def _db_path() -> Path:
 
 
 def _table() -> str:
-    return config_loader.duplicate_check().get("tableName", "processed_messages")
+    table_name = config_loader.duplicate_check().get(
+        "tableName", "processed_messages"
+    )
+
+    # Only allow safe SQLite table identifiers.
+    if not table_name.replace("_", "").isalnum():
+        raise ValueError("Invalid duplicate-check table name")
+
+    return table_name
 
 
 def _get_conn() -> sqlite3.Connection:
-    conn = sqlite3.connect(_db_path())
+    conn = sqlite3.connect(_db_path(), timeout=10)
+
     conn.execute(
-        f"""CREATE TABLE IF NOT EXISTS {_table()} (
-            message_id   TEXT PRIMARY KEY,
+        f"""
+        CREATE TABLE IF NOT EXISTS {_table()} (
+            message_id TEXT PRIMARY KEY,
             processed_at TEXT NOT NULL,
-            operator_id  TEXT DEFAULT ''
-        )"""
+            operator_id TEXT DEFAULT ''
+        )
+        """
     )
+
     conn.commit()
     return conn
 
 
-def verify(message_id: str) -> Literal["unique", "duplicate", "inconclusive"]:
-    """Check whether *message_id* has already been processed.
-
-    Returns
-    -------
-    'duplicate'    — message_id found in the processed table.
-    'unique'       — message_id not found; it is recorded as processed now.
-    'inconclusive' — empty / invalid message_id; replay must be blocked.
+def verify(
+    message_id: str,
+) -> Literal["unique", "duplicate", "inconclusive"]:
     """
+    Check processed-message history without modifying it.
+
+    Returns:
+        duplicate:
+            Message was previously marked processed.
+
+        unique:
+            No matching processed-message record exists.
+
+        inconclusive:
+            Message ID is missing or verification failed.
+
+    'unique' does NOT mean replay is safe.
+    """
+
     mid = (message_id or "").strip()
+
     if not mid:
         return "inconclusive"
+
+    conn = None
+
     try:
         conn = _get_conn()
-        cur = conn.cursor()
-        cur.execute(f"SELECT 1 FROM {_table()} WHERE message_id = ?", (mid,))
+
+        cur = conn.execute(
+            f"""
+            SELECT 1
+            FROM {_table()}
+            WHERE message_id = ?
+            LIMIT 1
+            """,
+            (mid,),
+        )
+
         if cur.fetchone():
-            conn.close()
             return "duplicate"
-        cur.execute(
-            f"INSERT INTO {_table()} (message_id, processed_at) VALUES (?, ?)",
-            (mid, datetime.now(timezone.utc).isoformat()),
-        )
-        conn.commit()
-        conn.close()
+
+        # Important: do NOT insert here.
         return "unique"
-    except sqlite3.Error as exc:
-        print(f"[duplicate_check] DB error: {exc}")
+
+    except (sqlite3.Error, ValueError) as exc:
+        logger.error("Duplicate verification failed: %s", exc)
         return "inconclusive"
 
+    finally:
+        if conn is not None:
+            conn.close()
 
-def mark_processed(message_id: str, operator_id: str = "") -> bool:
-    """Explicitly mark a message as processed (e.g. after confirmed replay).
 
-    Returns True on success.
+def mark_processed(
+    message_id: str,
+    operator_id: str = "",
+) -> bool:
     """
+    Mark a message processed ONLY after independently verified recovery.
+
+    Never call this after:
+    - AI analysis
+    - Destination probe
+    - Dry-run
+    - Approval
+    - Replay attempt without verified outcome
+    """
+
     mid = (message_id or "").strip()
+
     if not mid:
+        logger.warning("Cannot mark processed: missing message ID")
         return False
+
+    conn = None
+
     try:
         conn = _get_conn()
+
+        now = datetime.now(timezone.utc).isoformat()
+
         conn.execute(
-            f"""INSERT INTO {_table()} (message_id, processed_at, operator_id)
-                VALUES (?, ?, ?)
-                ON CONFLICT(message_id) DO UPDATE SET
-                    processed_at = excluded.processed_at,
-                    operator_id  = excluded.operator_id""",
-            (mid, datetime.now(timezone.utc).isoformat(), operator_id),
+            f"""
+            INSERT INTO {_table()}
+                (message_id, processed_at, operator_id)
+            VALUES (?, ?, ?)
+            ON CONFLICT(message_id) DO UPDATE SET
+                processed_at = excluded.processed_at,
+                operator_id = excluded.operator_id
+            """,
+            (mid, now, operator_id),
         )
+
         conn.commit()
-        conn.close()
+        logger.info("Processed-message record updated")
         return True
-    except sqlite3.Error as exc:
-        print(f"[duplicate_check] DB error: {exc}")
+
+    except (sqlite3.Error, ValueError) as exc:
+        logger.error("Failed to mark message processed: %s", exc)
         return False
+
+    finally:
+        if conn is not None:
+            conn.close()

@@ -307,9 +307,13 @@ class DlqMonitor:
         message_id = str(message.get("msgId") or "").strip()
         if message_id:
             return message_id
-        return "|".join(str(message.get(field) or "") for field in (
-            "correlId", "putDateTime", "targetQueue", "index"
-        ))
+        # Browse index changes between scans, so it must not be part of identity.
+        fallback_fields = (
+            "correlId", "putDateTime", "targetQueue", "targetQMgr",
+            "reasonCode", "format", "payloadLength", "originalApp",
+        )
+        fallback = "|".join(str(message.get(field) or "") for field in fallback_fields)
+        return fallback if fallback.strip("|") else "identity-unavailable"
 
     @staticmethod
     def _timestamp() -> str:
@@ -317,7 +321,21 @@ class DlqMonitor:
 
     def snapshot(self) -> dict:
         with self._condition:
-            return deepcopy(self._status)
+            snapshot = deepcopy(self._status)
+            last_checked = snapshot.get("lastChecked")
+            stale = False
+            if last_checked:
+                try:
+                    checked = datetime.fromisoformat(last_checked)
+                    age_seconds = (datetime.now(checked.tzinfo) - checked).total_seconds()
+                    stale = age_seconds > max(2 * self._interval, 60)
+                    snapshot["lastCheckAgeSeconds"] = max(0, int(age_seconds))
+                except (ValueError, TypeError):
+                    stale = True
+            elif snapshot.get("running"):
+                stale = snapshot.get("state") != "starting"
+            snapshot["stale"] = stale
+            return snapshot
 
     def start(self, body: dict, secrets: dict) -> dict:
         config = {
@@ -433,7 +451,7 @@ class DlqMonitor:
                         if key in current_keys:
                             message["monitorStatus"] = "Awaiting human review"
                         else:
-                            message["monitorStatus"] = "No longer in DLQ"
+                            message["monitorStatus"] = "Not currently observed in DLQ — outcome unverified"
                     self._active_keys = current_keys
                     while len(self._message_history) > self.MAX_RETAINED_MESSAGES:
                         self._message_history.pop(next(iter(self._message_history)))
@@ -768,28 +786,95 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         # Guardrails Approval Gate Decision Endpoint
+        # Approval records an operator decision only; it never executes MQ replay.
         if endpoint == "/api/guardrails/decide":
             import guardrails
-            import orchestrator
-            case_id = body.get("caseId", "")
-            decision = body.get("decision", "REJECTED")
-            operator_id = body.get("operatorId", "approver")
-            reason = body.get("reason", "")
+            import case_store
+            import approval_log
+
+            case_id = str(body.get("caseId", "")).strip()
+            decision = str(body.get("decision", "REJECTED")).upper()
+            operator_id = str(body.get("operatorId", "")).strip()
+            reason = str(body.get("reason", "")).strip()
+
+            if not operator_id:
+                self.send_json({"success": False, "error": "operatorId is required for the audit record."}, 400)
+                return
+
+            if decision not in {"APPROVED", "REJECTED"}:
+                self.send_json({"success": False, "error": "Decision must be APPROVED or REJECTED."}, 400)
+                return
+
+            case = case_store.get_case(case_id)
+            if not case:
+                self.send_json({"success": False, "error": f"Case {case_id} not found."}, 404)
+                return
+
+            evidence = case.get("evidence") or {}
+            recovery_plan = evidence.get("recoveryPlan") or {}
+            proposed_action = recovery_plan.get("action")
+
+            # HOLD acknowledgement is a record only. It is not resolution.
+            if decision == "APPROVED" and proposed_action == "HOLD":
+                evidence["humanDecision"] = {
+                    "decision": "HOLD_ACKNOWLEDGED",
+                    "operatorId": operator_id,
+                    "reason": reason,
+                    "timestamp": datetime.utcnow().isoformat(timespec="seconds") + "Z",
+                }
+                case_store.update_case(
+                    case_id,
+                    status="HELD",
+                    guardrail_state="HOLD_ACKNOWLEDGED",
+                    evidence=evidence,
+                )
+                approval_log.record(
+                    operator_id=operator_id,
+                    action="hold_acknowledged",
+                    message_id=case.get("message_id", ""),
+                    notes=f"Case {case_id} remains on DLQ. {reason}".strip(),
+                )
+                self.send_json({
+                    "success": True,
+                    "status": "HELD",
+                    "actionAttempted": False,
+                    "resolutionVerified": False,
+                    "message": (
+                        "HOLD acknowledged — NOT RESOLVED. No MQ action was performed; "
+                        "the message is expected to remain on the DLQ. Operator identity "
+                        "is recorded as supplied and is not authenticated by this endpoint."
+                    ),
+                })
+                return
+
+            # Only REPLAY_CANDIDATE cases may receive replay-related decisions.
+            if proposed_action != "REPLAY_CANDIDATE":
+                self.send_json({
+                    "success": False,
+                    "status": "ACTION_NOT_ELIGIBLE",
+                    "error": f"This case is {proposed_action or 'unclassified'}; replay approval is not eligible.",
+                }, 409)
+                return
 
             ok, msg = guardrails.decide_approval(case_id, decision, operator_id, reason)
             if not ok:
                 self.send_json({"success": False, "error": msg}, 400)
                 return
 
-            if decision == "APPROVED":
-                secrets = parse_env()
-                cfg = body.get("config", {})
-                cfg.setdefault("userId", secrets.get("userId", ""))
-                cfg.setdefault("password", secrets.get("password", ""))
-                exec_res = orchestrator.orchestrator.execute_approved_remediation(case_id, operator_id, cfg)
-                self.send_json({"success": True, "message": msg, "execution": exec_res})
-            else:
-                self.send_json({"success": True, "message": msg})
+            # IMPORTANT: do not call execute_approved_remediation here.
+            # Live replay remains disabled until authenticated approval,
+            # policy checks, duplicate verification, and outcome verification exist.
+            self.send_json({
+                "success": True,
+                "status": "APPROVAL_RECORDED",
+                "decision": decision,
+                "actionAttempted": False,
+                "resolutionVerified": False,
+                "message": (
+                    f"{decision} recorded for case {case_id}. No IBM MQ replay was executed. "
+                    "Live replay remains disabled."
+                ),
+            })
             return
 
         # Guardrails Kill-Switch Toggle Endpoint

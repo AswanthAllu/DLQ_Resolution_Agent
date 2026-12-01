@@ -4,6 +4,7 @@ let currentMessages = [];
 let pollTimer = null;
 let isFetching = false;
 const analysisCache = new Map();
+const chatSessions = new Map();
 const expandedAnalysisRows = new Set();
 
 // DOM Elements
@@ -30,6 +31,8 @@ const messagesTableBody = document.getElementById('messagesTableBody');
 const emptyState = document.getElementById('emptyState');
 const loadingIndicator = document.getElementById('loadingIndicator');
 const btnTogglePassword = document.getElementById('btnTogglePassword');
+const caseList = document.getElementById('caseList');
+const btnRefreshCases = document.getElementById('btnRefreshCases');
 
 // Toast helper
 function showToast(message, type = 'info') {
@@ -171,9 +174,10 @@ if (btnTestConn) {
 
 // 4. Fetch messages directly from connected IBM MQ DLQ (NOT from sqlite database)
 async function fetchDlqMessagesDirect(showSpinner = false) {
-  if (isFetching) return;
+  if (isFetching) return { success: false, error: 'DLQ refresh already in progress.' };
   isFetching = true;
   const cfg = getConnectionConfig();
+  let fetchOutcome = { success: false, messages: [] };
 
   if (showSpinner && currentMessages.length === 0) {
     loadingIndicator.classList.remove('hidden');
@@ -192,8 +196,12 @@ async function fetchDlqMessagesDirect(showSpinner = false) {
     if (result.success) {
       setConnStatus(true, result.qmgr || cfg.qmgr);
       metricCurDepth.textContent = result.curDepth != null ? result.curDepth : (result.messages || []).length;
-      currentMessages = result.messages || [];
-      renderTable();
+      const nextMessages = result.messages || [];
+      const previousIds = currentMessages.map(item => item.msgId || item.index).join('|');
+      const nextIds = nextMessages.map(item => item.msgId || item.index).join('|');
+      currentMessages = nextMessages;
+      if (previousIds !== nextIds) renderTable();
+      fetchOutcome = { success: true, messages: nextMessages };
     } else {
       setConnStatus(false);
       // If error occurs, keep last depth or show disconnected
@@ -206,6 +214,7 @@ async function fetchDlqMessagesDirect(showSpinner = false) {
     isFetching = false;
     loadingIndicator.classList.add('hidden');
   }
+  return fetchOutcome;
 }
 
 // Lightweight Markdown Renderer with Copyable Code Blocks
@@ -250,63 +259,383 @@ function renderMarkdown(md) {
   return html;
 }
 
-// AI Agent Message Analysis Execution
+function chatBubble(role, text, tone = '') {
+  const bubble = document.createElement('div');
+  bubble.className = `dlq-chat-bubble ${role === 'operator' ? 'operator' : 'agent'} ${tone}`;
+  const label = document.createElement('strong');
+  label.textContent = role === 'operator' ? 'OPERATOR' : 'AGENT';
+  const content = document.createElement('div');
+  content.className = 'dlq-chat-text';
+  content.innerHTML = renderMarkdown(text);
+  bubble.append(label, content);
+  return bubble;
+}
+
+function renderCaseChat(session, panel, message, busy = false) {
+  panel.replaceChildren();
+  panel.classList.add('dlq-chat-panel');
+  const transcript = document.createElement('div');
+  transcript.className = 'dlq-chat-transcript';
+  transcript.appendChild(chatBubble('agent', session.analysis));
+  const plan = session.plan || {};
+  const summary = [
+    `Recommendation: ${plan.action || 'HOLD'}`,
+    `Root cause: ${plan.rootCause || message.reasonName || `MQ reason ${message.reasonCode || 'unknown'}`}`,
+    `Remediation: ${plan.remediation || 'Keep the message on the DLQ and investigate.'}`,
+    `Destination check: ${(plan.destinationProbe || {}).status || 'NOT_CHECKED'}`,
+    ...(plan.blockers || []).map(item => `Safety check: ${item}`),
+  ].join('\n\n');
+  transcript.appendChild(chatBubble('agent', summary));
+  session.turns.forEach(turn => transcript.appendChild(chatBubble(turn.role, turn.text, turn.tone || '')));
+  if (busy) {
+    transcript.appendChild(chatBubble('agent', 'Working through the approved action and checking the MQ outcome…', 'working'));
+  }
+  panel.appendChild(transcript);
+
+  if (session.state === 'awaiting_decision') {
+    const prompt = document.createElement('p');
+    prompt.className = 'dlq-chat-prompt';
+    const isHold = plan.action === 'HOLD';
+    prompt.textContent = isHold
+      ? 'Acknowledge HOLD to record that you are keeping this message on the DLQ. This does not resolve the message or perform an MQ action.'
+      : 'Review this proposed replay. Approval records the operator decision; a resolution is shown only after the MQ outcome is verified.';
+    const actions = document.createElement('div');
+    actions.className = 'dlq-chat-actions';
+    const approve = document.createElement('button');
+    approve.className = 'btn btn-primary';
+    approve.type = 'button';
+    approve.textContent = isHold ? 'Acknowledge HOLD' : 'Approve replay proposal';
+    approve.addEventListener('click', () => approveCaseResolution(session, panel, message));
+    const reject = document.createElement('button');
+    reject.className = 'btn btn-outline';
+    reject.type = 'button';
+    reject.textContent = 'Reject / keep on DLQ';
+    reject.addEventListener('click', () => rejectCaseResolution(session, panel, message));
+    actions.append(approve, reject);
+    panel.append(prompt, actions);
+  } else if (session.state === 'blocked') {
+    const note = document.createElement('p');
+    note.className = 'dlq-chat-prompt';
+    note.textContent = 'The case is not resolved. Re-analyze after an administrator addresses the blocker. The agent will not retry a write automatically.';
+    panel.appendChild(note);
+    const retry = document.createElement('button');
+    retry.className = 'btn btn-outline';
+    retry.type = 'button';
+    retry.textContent = 'Re-check MQ and re-analyze';
+    retry.addEventListener('click', () => reanalyzeCase(session, panel, message));
+    panel.appendChild(retry);
+  } else if (session.state === 'held') {
+    const note = document.createElement('p');
+    note.className = 'dlq-chat-prompt';
+    note.textContent = `HELD — NOT RESOLVED. No MQ action was performed; the message remains on the DLQ. ${plan.remediation || 'Address the reported blocker, then refresh MQ evidence and re-analyze before considering replay.'} Re-check MQ and re-analyze before considering replay.`;
+    panel.appendChild(note);
+    const retry = document.createElement('button');
+    retry.className = 'btn btn-outline';
+    retry.type = 'button';
+    retry.textContent = 'Re-check MQ and re-analyze';
+    retry.addEventListener('click', () => reanalyzeCase(session, panel, message));
+    panel.appendChild(retry);
+  } else if (session.state === 'resolved') {
+    const note = document.createElement('p');
+    note.className = 'dlq-chat-prompt resolved';
+    note.textContent = 'Resolution verified: the action completed and the message is no longer present on the DLQ.';
+    panel.appendChild(note);
+  }
+
+  if (session.state !== 'working' && session.state !== 'resolved') {
+    const form = document.createElement('form');
+    form.className = 'dlq-chat-input-row';
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.placeholder = 'Ask the agent about this failure…';
+    input.setAttribute('aria-label', 'Ask the agent a follow-up question');
+    const send = document.createElement('button');
+    send.className = 'btn btn-secondary';
+    send.type = 'submit';
+    send.textContent = 'Send';
+    form.append(input, send);
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      const question = input.value.trim();
+      if (question) askAgentFollowup(session, panel, message, question);
+    });
+    panel.appendChild(form);
+  }
+}
+
+async function reanalyzeCase(session, panel, message) {
+  session.state = 'working';
+  renderCaseChat(session, panel, message, true);
+  try {
+    const response = await fetch('/api/pipeline/run', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        config: getConnectionConfig(), targetMsgId: message.msgId || '',
+        triggerType: 'manual_triage', operatorId: 'console-reviewer',
+        customQuery: 'Re-check the current MQ evidence after operator remediation. Report only actions that were verified.'
+      })
+    });
+    const result = await response.json();
+    if (!response.ok || !result.success) throw new Error(result.error || 'Re-analysis failed.');
+    const previousPlan = session.plan || {};
+    session.caseId = result.caseId;
+    session.analysis = result.analysis || 'I refreshed the available evidence.';
+    session.plan = result.recoveryPlan || {};
+    session.state = ['HOLD', 'REPLAY_CANDIDATE'].includes(session.plan.action) || result.status === 'PAUSED_FOR_APPROVAL'
+      ? 'awaiting_decision' : 'blocked';
+    const recommendationChanged = previousPlan.action !== session.plan.action;
+    const destinationChanged = previousPlan.destinationProbe?.status !== session.plan.destinationProbe?.status;
+    const changeText = recommendationChanged || destinationChanged
+      ? `The new analysis reports ${recommendationChanged ? `a recommendation change from ${previousPlan.action || 'unknown'} to ${session.plan.action || 'unknown'}` : 'a destination-check status change'}${destinationChanged ? ` (destination check: ${previousPlan.destinationProbe?.status || 'unknown'} → ${session.plan.destinationProbe?.status || 'unknown'})` : ''}.`
+      : `The recommendation remains ${session.plan.action || 'unknown'}; no change in recommendation or destination-check status was detected.`;
+    const rootCause = String(session.plan.rootCause || 'the reported blocker is still unresolved').replace(/[.\s]+$/, '');
+    const destinationStatus = session.plan.destinationProbe?.status || 'NOT_CHECKED';
+    const holdReason = session.plan.action === 'HOLD'
+      ? ` The message remains on HOLD because ${rootCause}. Destination check: ${destinationStatus}.`
+      : '';
+    session.turns.push({ role: 'agent', text: `MQ evidence was re-checked. ${changeText}${holdReason}` });
+    await refreshCases();
+  } catch (error) {
+    session.state = 'blocked';
+    session.turns.push({ role: 'agent', text: `I could not verify a resolution: ${error.message}`, tone: 'error' });
+  }
+  renderCaseChat(session, panel, message);
+}
+
+async function askAgentFollowup(session, panel, message, question) {
+  const priorState = session.state;
+  session.turns.push({ role: 'operator', text: question });
+  session.state = 'working';
+  renderCaseChat(session, panel, message, true);
+  try {
+    const history = session.turns.map(turn => `${turn.role.toUpperCase()}: ${turn.text}`).join('\n');
+    const response = await fetch('/api/agent/analyze', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        config: getConnectionConfig(), messages: [message], stream: false,
+        customQuery: `Case ${session.caseId || ''}. Conversation so far:\n${history}\n\nAnswer the latest operator question using available evidence. Do not say the message is resolved unless the MQ outcome was verified. Latest question: ${question}`
+      })
+    });
+    const result = await response.json();
+    if (!response.ok || !result.success) throw new Error(result.error || 'Agent response failed.');
+    session.turns.push({ role: 'agent', text: result.analysis || 'I have no additional verified findings.' });
+  } catch (error) {
+    session.turns.push({ role: 'agent', text: `I could not answer from current evidence: ${error.message}`, tone: 'error' });
+  }
+  session.state = session.plan?.action === 'HOLD' && priorState === 'held' ? 'held' : 'awaiting_decision';
+  renderCaseChat(session, panel, message);
+}
+
 async function analyzeDlqMessage(message, panel, btn) {
   const cacheKey = message.msgId || String(message.index);
-  const cached = analysisCache.get(cacheKey);
-  if (cached) {
-    panel.innerHTML = renderMarkdown(cached);
+  const existing = chatSessions.get(cacheKey);
+  if (existing) {
+    renderCaseChat(existing, panel, message);
     return;
   }
 
   btn.disabled = true;
-  btn.textContent = 'Analyzing...';
-  panel.innerHTML = `
-    <div class="ai-thinking" style="padding: 1rem; display: flex; align-items: center; gap: 0.75rem; background: rgba(56, 189, 248, 0.05); border: 1px dashed rgba(56, 189, 248, 0.3); border-radius: var(--radius-sm);">
-      <div class="spinner" style="width: 20px; height: 20px; border-width: 2px;"></div>
-      <span style="color: var(--accent-cyan); font-size: 0.88rem;">AI Agent is inspecting message metadata, MQMD headers, and diagnosing root cause...</span>
-    </div>
-  `;
-
+  btn.textContent = 'Analyzing…';
+  panel.classList.add('dlq-chat-panel');
+  panel.innerHTML = '<div class="dlq-chat-loading"><div class="spinner"></div><span>Agent is checking MQ evidence and preparing a recommendation…</span></div>';
   try {
-    const response = await fetch('/api/agent/analyze', {
+    const response = await fetch('/api/pipeline/run', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         config: getConnectionConfig(),
-        messages: [message],
-        customQuery: `Analyze this DLQ message thoroughly. Provide:
-1. Root Cause Analysis: Exactly why did this message fail to reach its destination?
-2. MQMD & Header Diagnostics: Review CCSID (${message.ccsid || 'N/A'}), Encoding (${message.encoding || 'N/A'}), Format (${message.format || 'N/A'}), Target Queue (${message.targetQueue || 'N/A'}), Reason (${message.reasonCode || '0'} ${message.reasonName || ''}).
-3. Remediation Action Recommendation: Based on your analysis, recommend and highlight ONE of:
-   - REPLAY: Retry processing the failed message after fixing the issue.
-   - HOLD: Keep the message in the DLQ until the issue is resolved.
-   - ESCALATE: Forward the issue to a human engineer for further investigation.
-4. Concrete Remediation: Provide exact copy-paste-ready runmqsc / MQ commands to fix the root cause.`,
-        stream: false
+        targetMsgId: message.msgId || '',
+        triggerType: 'manual_triage',
+        operatorId: 'console-reviewer',
+        customQuery: 'Give the operator the root cause, evidence, remediation and recommendation. Do not claim a change or replay has happened.'
       })
     });
     const result = await response.json();
+    if (!response.ok || !result.success) throw new Error(result.error || `Agent returned HTTP ${response.status}`);
 
-    if (!response.ok || !result.success) {
-      throw new Error(result.error || `AI Agent returned HTTP ${response.status}`);
-    }
-
-    const analysisText = result.analysis || 'The AI Agent finished analysis with no findings.';
-    analysisCache.set(cacheKey, analysisText);
-    panel.innerHTML = renderMarkdown(analysisText);
+    const plan = result.recoveryPlan || {};
+    const session = {
+      caseId: result.caseId,
+      analysis: result.analysis || 'I inspected the available MQ evidence.',
+      plan,
+      state: result.status === 'PAUSED_FOR_APPROVAL' || plan.action === 'HOLD' || plan.action === 'REPLAY_CANDIDATE' ? 'awaiting_decision' : 'blocked',
+      turns: [],
+    };
+    chatSessions.set(cacheKey, session);
+    analysisCache.set(cacheKey, session.analysis);
+    renderCaseChat(session, panel, message);
+    await refreshCases();
   } catch (err) {
-    panel.innerHTML = `
-      <div class="alert-box alert-error" style="margin: 0;">
-        <strong>AI Analysis Failed:</strong> ${err.message}
-      </div>
-    `;
-    showToast(`AI Analysis error: ${err.message}`, 'error');
+    panel.textContent = `Analysis failed: ${err.message}`;
+    showToast(`Analysis failed: ${err.message}`, 'error');
   } finally {
     btn.disabled = false;
     btn.textContent = 'Hide Analysis';
   }
 }
+
+async function approveCaseResolution(session, panel, message) {
+  const isHold = session.plan?.action === 'HOLD';
+  const operatorId = window.prompt('Enter your operator name for the audit record (this name is recorded but is not authenticated):');
+  if (!operatorId?.trim()) return;
+  session.turns.push({ role: 'operator', text: isHold ? 'Acknowledge HOLD; keep the message on the DLQ.' : 'Approve replay proposal', tone: '' });
+  session.state = 'working';
+  renderCaseChat(session, panel, message, true);
+  try {
+    const response = await fetch('/api/guardrails/decide', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        caseId: session.caseId,
+        decision: 'APPROVED',
+        operatorId: operatorId.trim(),
+        reason: isHold ? 'Operator acknowledged HOLD; keep message on DLQ.' : 'Operator approved the proposed replay.',
+        config: getConnectionConfig(),
+      })
+    });
+    const result = await response.json();
+    if (isHold && response.ok && result.success && result.status === 'HELD') {
+      session.state = 'held';
+      session.turns.push({ role: 'agent', text: `HELD — NOT RESOLVED. HOLD acknowledgement recorded for audit; the operator name is not authenticated. No MQ action was performed and the message remains on the DLQ. Remediation: ${session.plan?.remediation || 'Address the reported blocker, then refresh MQ evidence and re-analyze before considering replay.'}`, tone: 'error' });
+      renderCaseChat(session, panel, message);
+      await refreshCases();
+      return;
+    }
+    const execution = result.execution || {};
+    const actionVerified = response.ok && result.success && execution.success &&
+      execution.outcomeVerified === true && execution.messageRemovedFromDlq === true &&
+      execution.destinationConfirmed === true;
+    if (actionVerified) {
+      const dlqCheck = await fetchDlqMessagesDirect(false);
+      const stillPresent = !dlqCheck.success || dlqCheck.messages.some(item => item.msgId === message.msgId);
+      if (!stillPresent) {
+        session.state = 'resolved';
+        session.turns.push({ role: 'agent', text: 'The approved replay completed. MQ verified the destination outcome, and a fresh DLQ browse confirms this message is no longer present.', tone: 'success' });
+      } else {
+        session.state = 'blocked';
+        session.turns.push({ role: 'agent', text: 'NOT RESOLVED. The message is still present on the DLQ or the verification browse failed. It remains visible for review.', tone: 'error' });
+      }
+      const archive = document.getElementById('resolutionChatArchive');
+      const archiveBody = document.getElementById('resolutionChatBody');
+      if (session.state === 'resolved' && archive && archiveBody) {
+        archive.classList.remove('hidden');
+        renderCaseChat(session, archiveBody, message);
+        chatSessions.delete(message.msgId || String(message.index));
+        analysisCache.delete(message.msgId || String(message.index));
+        expandedAnalysisRows.delete(message.msgId || String(message.index));
+      }
+    } else {
+      session.state = 'blocked';
+      const error = execution.error || result.error || result.message || 'The action did not return verified replay and DLQ removal evidence.';
+      session.turns.push({ role: 'agent', text: `NOT RESOLVED. ${error}\n\nNo successful resolution was verified. The message is being kept on the DLQ for review.`, tone: 'error' });
+      await fetchDlqMessagesDirect(false);
+    }
+  } catch (error) {
+    session.state = 'blocked';
+    session.turns.push({ role: 'agent', text: `NOT RESOLVED. The action could not be verified: ${error.message}. The message remains under review on the DLQ.`, tone: 'error' });
+  }
+  renderCaseChat(session, panel, message);
+  await refreshCases();
+}
+
+async function rejectCaseResolution(session, panel, message) {
+  if (session.plan?.action === 'REPLAY_CANDIDATE') {
+    const operatorId = window.prompt('Enter your operator name for the audit record:');
+    if (!operatorId?.trim()) return;
+    try {
+      const response = await fetch('/api/guardrails/decide', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ caseId: session.caseId, decision: 'REJECTED', operatorId: operatorId.trim(), reason: 'Operator rejected replay; keep on DLQ.' })
+      });
+      const result = await response.json();
+      if (!response.ok || !result.success) throw new Error(result.error || 'Decision could not be recorded.');
+    } catch (error) {
+      session.turns.push({ role: 'agent', text: `The rejection could not be recorded: ${error.message}` , tone: 'error' });
+    }
+  }
+  session.turns.push({ role: 'operator', text: 'Reject; keep the message on the DLQ.' });
+  session.state = 'blocked';
+  session.turns.push({ role: 'agent', text: 'Understood. No MQ action was performed; the message remains on the DLQ for further review.' });
+  renderCaseChat(session, panel, message);
+}
+
+async function refreshCases() {
+  if (!caseList) return;
+  try {
+    const response = await fetch('/api/cases');
+    const result = await response.json();
+    caseList.replaceChildren();
+    const cases = result.cases || [];
+    if (!cases.length) {
+      const empty = document.createElement('p');
+      empty.className = 'text-muted';
+      empty.textContent = 'No agent cases yet. Analyze a DLQ message to start an investigation.';
+      caseList.appendChild(empty);
+      return;
+    }
+    cases.forEach(item => {
+      const card = document.createElement('article');
+      card.className = 'approval-card-item';
+      const info = document.createElement('div');
+      info.className = 'approval-info';
+      const heading = document.createElement('strong');
+      heading.textContent = `${item.case_id} · ${item.status} · ${item.reason_name || `MQ ${item.reason_code}`}`;
+      const detail = document.createElement('span');
+      detail.className = 'text-muted text-sm';
+      detail.textContent = `${item.qmgr} / ${item.dlq_name} · ${item.message_id || 'No message ID'} · ${item.failure_class}`;
+      const evidence = item.evidence || {};
+      const plan = evidence.recoveryPlan || {};
+      const state = document.createElement('span');
+      state.className = 'text-sm';
+      state.textContent = `Proposed: ${plan.action || 'Review'} · Duplicate check: ${plan.duplicateStatus || 'not checked'} · ${plan.blockers?.join(' ') || 'No additional blockers recorded.'}`;
+      info.append(heading, detail, state);
+      card.appendChild(info);
+      const approval = evidence.approval;
+      const holdNeedsAck = plan.action === 'HOLD' && !evidence.humanDecision;
+      if (approval?.status === 'PENDING_APPROVAL' || holdNeedsAck) {
+        const actions = document.createElement('div');
+        actions.className = 'approval-action-btn-group';
+        const decisions = holdNeedsAck
+          ? [{ value: 'APPROVED', label: 'Acknowledge HOLD' }]
+          : [{ value: 'APPROVED', label: 'Approve proposal' }, { value: 'REJECTED', label: 'Reject' }];
+        decisions.forEach(({ value: decision, label }) => {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.className = decision === 'APPROVED' ? 'btn btn-primary' : 'btn btn-outline';
+          button.textContent = label;
+          button.addEventListener('click', async () => {
+            const operatorId = window.prompt('Enter your operator name for the audit record (this name is recorded but is not authenticated):');
+            if (!operatorId?.trim()) return;
+            const reason = window.prompt('Decision note (optional):') || '';
+            button.disabled = true;
+            try {
+              const response = await fetch('/api/guardrails/decide', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ caseId: item.case_id, decision, operatorId: operatorId.trim(), reason })
+              });
+              const outcome = await response.json();
+              if (!response.ok || !outcome.success) throw new Error(outcome.execution?.error || outcome.error || 'Decision failed');
+              showToast(outcome.message || `Decision recorded: ${decision}`, 'success');
+              await refreshCases();
+            } catch (error) {
+              showToast(error.message, 'error');
+              await refreshCases();
+            }
+          });
+          actions.appendChild(button);
+        });
+        card.appendChild(actions);
+      }
+      caseList.appendChild(card);
+    });
+  } catch (error) {
+    caseList.textContent = `Could not load cases: ${error.message}`;
+  }
+}
+
+if (btnRefreshCases) btnRefreshCases.addEventListener('click', refreshCases);
 
 // 5. Render DLQ Messages Table
 function renderTable() {
@@ -378,8 +707,10 @@ function renderTable() {
     panel.style.borderRadius = 'var(--radius-sm)';
     panel.style.margin = '0.5rem 0';
     
-    // If cached and already expanded, render cached content
-    if (isExpanded && analysisCache.has(msgKey)) {
+    // Preserve the conversation when the live DLQ poll rebuilds the table.
+    if (isExpanded && chatSessions.has(msgKey)) {
+      renderCaseChat(chatSessions.get(msgKey), panel, m);
+    } else if (isExpanded && analysisCache.has(msgKey)) {
       panel.innerHTML = renderMarkdown(analysisCache.get(msgKey));
     }
 
@@ -412,6 +743,7 @@ if (tableFilter) {
 // 6. Application Startup & 5-Second Periodic Polling
 async function initialize() {
   await loadInitialConfig();
+  await refreshCases();
   // Fetch immediately on startup
   await fetchDlqMessagesDirect(true);
 

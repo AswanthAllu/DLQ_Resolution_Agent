@@ -141,9 +141,25 @@
     </div>
   </main>
 
+  <section id="resolutionChatArchive" class="card hidden" style="margin: 1.5rem;">
+    <div class="card-header"><div class="card-title-group"><h3>Resolution conversation</h3><p class="text-muted">Post-action verification and final agent status.</p></div></div>
+    <div id="resolutionChatBody"></div>
+  </section>
+
+  <section class="card" style="margin: 1.5rem;">
+    <div class="card-header">
+      <div class="card-title-group">
+        <h3>Agent Cases & Human Review</h3>
+        <p class="text-muted">The agent gathers evidence and proposes recovery. This local console records an operator name but does not authenticate it. Replay remains blocked until authenticated approval, transactional MQ execution, and outcome verification are available.</p>
+      </div>
+      <button id="btnRefreshCases" class="btn btn-outline" type="button">Refresh cases</button>
+    </div>
+    <div id="caseList" class="approval-items-list"><p class="text-muted">Loading cases…</p></div>
+  </section>
+
   <!-- Toast Container -->
   <div id="toastContainer" class="toast-container"></div>
 
-  <script src="app.js?v=streamlined-dlq"></script>
+  <script src="app.js?v=operator-chat-workflow"></script>
 </body>
 </html>

@@ -1,17 +1,27 @@
-"""mcp_tools.py — Tool Layer (MCP Server abstraction).
 
-Per Figure 2: Tool layer (MCP server) providing:
-- Read-only connectors (MQ Browse, ACE Log Platform, Queue Inspector, Reason Catalog)
-- Gated write tools (Replay to Target Queue, Queue Configuration Remediation)
-- Scope checks, payload masking, and caching inside each tool
-- Reaches enterprise systems through least-privilege service accounts
+"""
+mcp_tools.py
+
+IBM MQ tool layer.
+
+Read-only:
+- Browse DLQ
+- Probe destination
+- Lookup MQ reason codes
+- Correlate ACE logs
+
+Simulation:
+- Replay dry-run
+
+Live replay:
+- Explicitly disabled.
+- Does not call PowerShell.
 """
 
 from __future__ import annotations
 
-import json
 import re
-from typing import Any, Optional
+from typing import Any
 
 import diagnosis
 import Invoke_powershell_bridge
@@ -19,30 +29,58 @@ import shared_platform
 
 
 class ScopeViolationError(Exception):
-    """Raised when an operation requests targets outside configured scopes."""
-    pass
+    """Raised when an operation exceeds its configured scope."""
 
 
-# ---------------------------------------------------------------------------
-# Scope & Masking Helpers
-# ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------
+# Payload masking
+# ---------------------------------------------------------------------
 
 def mask_sensitive_payload(text: str) -> str:
-    """Mask PII, card numbers, passwords, and tokens before sending to LLM or tools."""
+    """Mask common sensitive information before displaying or analyzing."""
+
     if not text:
         return ""
-    # Mask credit card numbers (13-16 digits with optional spaces or dashes)
-    masked = re.sub(r"\b(?:\d[ -]*?){13,16}\b", "[REDACTED_PAN]", text)
-    # Mask authorization bearer tokens
-    masked = re.sub(r"(Bearer\s+)[A-Za-z0-9_\-\.]+", r"\1[REDACTED_TOKEN]", masked, flags=re.IGNORECASE)
-    # Mask password key-value patterns
-    masked = re.sub(r'(["\']?password["\']?\s*[:=]\s*["\'])([^"\']+)(["\'])', r"\1[REDACTED_PASSWORD]\3", masked, flags=re.IGNORECASE)
+
+    masked = text
+
+    # Credit/debit card-like numbers
+    masked = re.sub(
+        r"\b(?:\d[ -]*?){13,16}\b",
+        "[REDACTED_PAN]",
+        masked,
+    )
+
+    # Bearer tokens
+    masked = re.sub(
+        r"(Bearer\s+)[A-Za-z0-9_\-\.]+",
+        r"\1[REDACTED_TOKEN]",
+        masked,
+        flags=re.IGNORECASE,
+    )
+
+    # Password values
+    masked = re.sub(
+        r'(["\']?password["\']?\s*[:=]\s*["\'])([^"\']+)(["\'])',
+        r"\1[REDACTED_PASSWORD]\3",
+        masked,
+        flags=re.IGNORECASE,
+    )
+
+    # API key / token values
+    masked = re.sub(
+        r'(["\']?(?:api[_-]?key|access[_-]?token|secret)["\']?\s*[:=]\s*["\'])([^"\']+)(["\'])',
+        r"\1[REDACTED_SECRET]\3",
+        masked,
+        flags=re.IGNORECASE,
+    )
+
     return masked
 
 
-# ---------------------------------------------------------------------------
-# READ-ONLY CONNECTORS
-# ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------
+# Read-only MQ browse
+# ---------------------------------------------------------------------
 
 def tool_mq_browse_dlq(
     qmgr: str,
@@ -54,7 +92,8 @@ def tool_mq_browse_dlq(
     password: str = "",
     max_messages: int = 50,
 ) -> dict[str, Any]:
-    """Read-only connector: Browse DLQ messages, decode MQMD and MQDLH structures."""
+    """Browse DLQ messages without removing them."""
+
     args = [
         "-Action", "Triage",
         "-TargetQMgr", qmgr,
@@ -64,19 +103,28 @@ def tool_mq_browse_dlq(
         "-DlqParam", dlq_name,
         "-MaxMessages", str(max_messages),
     ]
+
     if user_id:
         args += ["-UserParam", user_id]
+
     if password:
         args += ["-PasswordParam", password]
 
     raw_result = Invoke_powershell_bridge.run_ps(args)
-    # Apply payload masking to every browsed message
+
     if raw_result.get("success") and "messages" in raw_result:
-        for m in raw_result["messages"]:
-            if "payloadText" in m:
-                m["payloadText"] = mask_sensitive_payload(m["payloadText"])
+        for message in raw_result["messages"]:
+            payload = message.get("payloadText")
+
+            if isinstance(payload, str):
+                message["payloadText"] = mask_sensitive_payload(payload)
+
     return raw_result
 
+
+# ---------------------------------------------------------------------
+# Read-only destination probe
+# ---------------------------------------------------------------------
 
 def tool_mq_probe_queue(
     qmgr: str,
@@ -87,7 +135,14 @@ def tool_mq_probe_queue(
     user_id: str = "",
     password: str = "",
 ) -> dict[str, Any]:
-    """Read-only connector: Probe if target destination queue exists and inspect current depth."""
+    """
+    Probe destination queue.
+
+    A failed probe is not automatically classified as a missing queue.
+    It may be caused by authorization, connectivity, timeout,
+    or other MQ errors.
+    """
+
     args = [
         "-Action", "TestConnection",
         "-TargetQMgr", qmgr,
@@ -96,47 +151,68 @@ def tool_mq_probe_queue(
         "-ChannelParam", channel,
         "-DlqParam", queue_name,
     ]
+
     if user_id:
         args += ["-UserParam", user_id]
+
     if password:
         args += ["-PasswordParam", password]
 
-    res = Invoke_powershell_bridge.run_ps(args)
-    if res.get("success"):
+    result = Invoke_powershell_bridge.run_ps(args)
+
+    if result.get("success"):
         return {
             "exists": True,
             "queue": queue_name,
             "qmgr": qmgr,
-            "currentDepth": res.get("curDepth", 0),
+            "currentDepth": result.get("curDepth"),
             "status": "AVAILABLE",
+            "evidence": "Probe returned success.",
         }
+
     return {
-        "exists": False,
+        "exists": None,
         "queue": queue_name,
         "qmgr": qmgr,
-        "error": res.get("error", "Queue probe failed"),
-        "status": "UNREACHABLE_OR_MISSING",
+        "status": "UNVERIFIED",
+        "error": result.get("error", "Probe failed."),
+        "evidence": (
+            "Probe failed. Queue absence, authorization failure, "
+            "connectivity failure, and timeout have not been distinguished."
+        ),
     }
 
+
+# ---------------------------------------------------------------------
+# ACE log correlation
+# ---------------------------------------------------------------------
 
 def tool_ace_log_correlate(
     msg_id: str,
     correl_id: str = "",
     timestamp: str = "",
 ) -> list[dict[str, Any]]:
-    """Read-only connector: Query log platform / Windows event logs for correlated ACE BIP events."""
-    # Already integrated into Invoke-DlqTriage.ps1 Search-AceLogs
+    """Read-only ACE event correlation."""
+
+    # Existing PowerShell adapter does not yet provide this connector.
     return []
 
 
-def tool_lookup_reason_knowledge(reason_code: int) -> dict[str, Any]:
-    """Read-only connector: Retrieve technical catalog diagnosis and IBM runbook links."""
+# ---------------------------------------------------------------------
+# MQ reason code knowledge
+# ---------------------------------------------------------------------
+
+def tool_lookup_reason_knowledge(
+    reason_code: int,
+) -> dict[str, Any]:
+    """Look up technical MQ reason code information."""
+
     return diagnosis.enrich(reason_code)
 
 
-# ---------------------------------------------------------------------------
-# GATED WRITE TOOLS (Protected by Guardrails)
-# ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------
+# Dry-run simulation
+# ---------------------------------------------------------------------
 
 def tool_mq_simulate_replay(
     qmgr: str,
@@ -148,7 +224,20 @@ def tool_mq_simulate_replay(
     user_id: str = "",
     password: str = "",
 ) -> dict[str, Any]:
-    """Gated write tool (Dry-Run): Verifies target queue connectivity and simulates stripping MQDLH without modifying messages."""
+    """
+    Dry-run only.
+
+    Does not remove the DLQ message.
+    Does not prove replay will succeed.
+    """
+
+    if not target_msg_id:
+        return {
+            "success": False,
+            "status": "BLOCKED",
+            "error": "A specific message ID is required.",
+        }
+
     args = [
         "-Action", "Replay",
         "-TargetQMgr", qmgr,
@@ -159,13 +248,27 @@ def tool_mq_simulate_replay(
         "-TargetMsgId", target_msg_id,
         "-DryRun:$true",
     ]
+
     if user_id:
         args += ["-UserParam", user_id]
+
     if password:
         args += ["-PasswordParam", password]
 
-    return Invoke_powershell_bridge.run_ps(args)
+    result = Invoke_powershell_bridge.run_ps(args)
 
+    # Make the outcome clear even if the PowerShell adapter
+    # returns a generic success response.
+    result["executionMode"] = "DRY_RUN"
+    result["messageRemovedFromDLQ"] = False
+    result["resolutionVerified"] = False
+
+    return result
+
+
+# ---------------------------------------------------------------------
+# Live replay — DISABLED
+# ---------------------------------------------------------------------
 
 def tool_mq_execute_live_replay(
     qmgr: str,
@@ -178,30 +281,43 @@ def tool_mq_execute_live_replay(
     user_id: str = "",
     password: str = "",
 ) -> dict[str, Any]:
-    """Gated write tool (Live Execution): Replays the stripped payload to the target destination and removes from DLQ.
-
-    MUST ONLY be called after passing Guardrails approval.
     """
-    args = [
-        "-Action", "Replay",
-        "-TargetQMgr", qmgr,
-        "-HostNameParam", host,
-        "-PortParam", str(port),
-        "-ChannelParam", channel,
-        "-DlqParam", dlq_name,
-        "-TargetMsgId", target_msg_id,
-        "-DryRun:$false",
-    ]
-    if user_id:
-        args += ["-UserParam", user_id]
-    if password:
-        args += ["-PasswordParam", password]
+    Live replay is intentionally disabled.
 
-    return Invoke_powershell_bridge.run_ps(args)
+    This function DOES NOT call PowerShell.
+    It DOES NOT put messages on destination queues.
+    It DOES NOT remove messages from the DLQ.
+
+    A future implementation must include:
+    - Reliable exact message identity.
+    - Destination verification.
+    - Duplicate protection.
+    - Explicit authenticated approval.
+    - Safe execution.
+    - Destination outcome verification.
+    - Exact DLQ message removal verification.
+    """
+
+    return {
+        "success": False,
+        "status": "REPLAY_DISABLED",
+        "executionMode": "DISABLED",
+        "message": (
+            "Live replay is disabled. No MQ action was attempted. "
+            "The current adapter does not support safe verified replay."
+        ),
+        "messageId": target_msg_id,
+        "actionAttempted": False,
+        "messageRemovedFromDLQ": False,
+        "resolutionVerified": False,
+    }
 
 
-# Register all tools into shared_platform registry
-for _t in [
+# ---------------------------------------------------------------------
+# Shared tool registration
+# ---------------------------------------------------------------------
+
+for _tool in [
     tool_mq_browse_dlq,
     tool_mq_probe_queue,
     tool_ace_log_correlate,
@@ -209,4 +325,4 @@ for _t in [
     tool_mq_simulate_replay,
     tool_mq_execute_live_replay,
 ]:
-    shared_platform.register_tool(_t.__name__, _t)
+    shared_platform.register_tool(_tool.__name__, _tool)

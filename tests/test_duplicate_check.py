@@ -30,12 +30,12 @@ class TestDuplicateCheck(unittest.TestCase):
             result = duplicate_check.verify("AABBCCDD")
             self.assertEqual(result, "unique")
 
-    def test_second_check_is_duplicate(self):
+    def test_verification_does_not_mark_message_processed(self):
         with self._patch():
             import duplicate_check
             duplicate_check.verify("AABBCCDD")
             result = duplicate_check.verify("AABBCCDD")
-            self.assertEqual(result, "duplicate")
+            self.assertEqual(result, "unique")
 
     def test_empty_id_is_inconclusive(self):
         with self._patch():
